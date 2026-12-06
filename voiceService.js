@@ -133,7 +133,7 @@ async function handleVoice(req, res, url) {
     releaseWorker();
   };
   res.on('close', cancel);
-  const timeout = setTimeout(cancel, bridge ? 900000 : 120000); // a throttled background passage may take minutes
+  const timeout = setTimeout(cancel, bridge ? 900000 : 600000); // a throttled background passage may take minutes
   try {
     const wav = await generate({ text: payload.text, voice: payload.voice, rate: payload.rate });
     if (!cancelled) send(res, 200, wav, { 'Content-Type': 'audio/wav', 'X-Content-Type-Options': 'nosniff' });
