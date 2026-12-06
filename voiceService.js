@@ -1,5 +1,4 @@
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const readline = require('readline');
@@ -50,35 +49,6 @@ let worker;
 let pending;
 let idleTimer;
 let reserved = false;
-const FALLBACK_VOICE = 'pt_PT-tugao';
-
-// The Sopro voices load a large model; on a machine that is swapping or has a long run queue that load never
-// finishes and, because the engine serves one passage at a time, it also blocks the small Piper voice. Under
-// pressure the reader gets the fast Piper voice straight away instead of a request that hangs for minutes.
-function underPressure() {
-  let available = Infinity;
-  try {
-    const match = fs.readFileSync('/proc/meminfo', 'utf8').match(/MemAvailable:\s+(\d+) kB/);
-    if (match) available = Number(match[1]) * 1024;
-  } catch { /* not Linux: judge by load only */ }
-  const cores = os.cpus()?.length || 1;
-  return os.loadavg()[0] > Math.max(8, cores * 2) || available < 1200 * 1024 * 1024;
-}
-
-function abortPending() {
-  if (pending) { const job = pending; pending = null; job.reject(new Error('aborted')); }
-  releaseWorker();
-}
-
-function generateWithin(payload, ms) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { abortPending(); reject(new Error('timeout')); }, ms);
-    generate(payload).then(
-      value => { clearTimeout(timer); resolve(value); },
-      error => { clearTimeout(timer); reject(error); }
-    );
-  });
-}
 
 function releaseWorker() {
   clearTimeout(idleTimer);
@@ -116,7 +86,7 @@ function generate(payload) {
           if (wav.toString('ascii', 0, 4) !== 'RIFF') throw new Error('invalid-audio');
           job.resolve(wav);
         } catch (error) { job.reject(error); }
-        idleTimer = setTimeout(releaseWorker, 5 * 60 * 1000);
+        idleTimer = setTimeout(releaseWorker, 10 * 60 * 1000);
         idleTimer.unref();
       });
     }
@@ -129,7 +99,7 @@ async function handleVoice(req, res, url) {
   if (url.pathname === '/api/voice/status') {
     if (req.method !== 'GET') return send(res, 405, { error: 'method' }, { Allow: 'GET' });
     const voices = availableVoices();
-    return send(res, 200, { available: voices.length > 0, voices, pressure: underPressure() });
+    return send(res, 200, { available: voices.length > 0, voices });
   }
   if (req.method !== 'POST') return send(res, 405, { error: 'method' }, { Allow: 'POST' });
   // An optional server-to-server bridge lets the local reader reuse this worker.
@@ -154,13 +124,6 @@ async function handleVoice(req, res, url) {
   if (!availableVoices().some(voice => voice.id === payload.voice)) return send(res, 503, { error: 'voice-unavailable' });
   if (res.destroyed) return;
   if (reserved) return send(res, 429, { error: 'busy' }, { 'Retry-After': '2' });
-  const hasFallback = availableVoices().some(voice => voice.id === FALLBACK_VOICE);
-  let usedVoice = payload.voice;
-  let fallbackReason = '';
-  if (hasFallback && usedVoice !== FALLBACK_VOICE && /^sopro/.test(usedVoice) && underPressure()) {
-    usedVoice = FALLBACK_VOICE;
-    fallbackReason = 'pressure';
-  }
   reserved = true;
   let cancelled = false;
   const cancel = () => {
@@ -170,24 +133,10 @@ async function handleVoice(req, res, url) {
     releaseWorker();
   };
   res.on('close', cancel);
-  const timeout = setTimeout(cancel, bridge ? 900000 : 810000); // a throttled background passage may take minutes
+  const timeout = setTimeout(cancel, bridge ? 900000 : 600000); // a throttled background passage may take minutes
   try {
-    let wav;
-    try {
-      wav = await generateWithin({ text: payload.text, voice: usedVoice, rate: payload.rate },
-        usedVoice === FALLBACK_VOICE ? (bridge ? 900000 : 600000) : 180000);
-    } catch (error) {
-      // If the chosen voice fails (or never finishes loading), the passage is still read with the fast Piper voice.
-      if (cancelled || usedVoice === FALLBACK_VOICE || !hasFallback) throw error;
-      usedVoice = FALLBACK_VOICE;
-      fallbackReason = 'failed';
-      wav = await generateWithin({ text: payload.text, voice: usedVoice, rate: payload.rate }, bridge ? 900000 : 600000);
-    }
-    if (!cancelled) send(res, 200, wav, {
-      'Content-Type': 'audio/wav',
-      'X-Content-Type-Options': 'nosniff',
-      ...(fallbackReason ? { 'X-Voice-Fallback': usedVoice, 'X-Voice-Fallback-Reason': fallbackReason } : {})
-    });
+    const wav = await generate({ text: payload.text, voice: payload.voice, rate: payload.rate });
+    if (!cancelled) send(res, 200, wav, { 'Content-Type': 'audio/wav', 'X-Content-Type-Options': 'nosniff' });
   } catch {
     if (!res.destroyed) send(res, cancelled ? 504 : 502, { error: 'synthesis-failed' });
   } finally {
