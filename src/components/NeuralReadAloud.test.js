@@ -100,3 +100,62 @@ test('seeks to the chosen passage and ignores the old playback callback', async 
   await waitFor(() => expect(play).toHaveBeenCalledTimes(3));
   expect(screen.getByRole('slider', { name: /Posição no artigo/ })).toHaveValue('0');
 });
+
+test('fetches current passage before prefetching next passage without concurrent voice calls', async () => {
+  const content = `${'First passage sentence. '.repeat(24)}${'Second passage sentence. '.repeat(24)}`;
+  render(<NeuralReadAloud title="Title" content={content} />);
+  await waitFor(() => expect(screen.getByText('Ouvir artigo')).toBeEnabled());
+
+  let resolveFirst;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const requestedTexts = [];
+  fetch.mockImplementation((_url, options) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    requestedTexts.push(JSON.parse(options.body).text);
+    if (requestedTexts.length === 1) {
+      return new Promise(resolve => {
+        resolveFirst = () => {
+          inFlight--;
+          resolve({ ok: true, blob: async () => new Blob(['wav-0']) });
+        };
+      });
+    }
+    inFlight--;
+    return Promise.resolve({ ok: true, blob: async () => new Blob(['wav-1']) });
+  });
+
+  fireEvent.click(screen.getByText('Ouvir artigo'));
+  await waitFor(() => expect(requestedTexts).toHaveLength(1));
+  expect(requestedTexts[0]).toContain('First passage sentence.');
+  // Prefetch must wait until passage 0 finishes.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(requestedTexts).toHaveLength(1);
+
+  await act(async () => resolveFirst());
+  await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(requestedTexts).toHaveLength(2));
+  expect(requestedTexts[1]).toContain('Second passage sentence.');
+  expect(maxInFlight).toBe(1);
+});
+
+test('retries 429 busy responses and recovers once the worker frees up', async () => {
+  jest.useFakeTimers();
+  try {
+    render(<NeuralReadAloud title="Title" content="<p>Short text</p>" />);
+    await waitFor(() => expect(screen.getByText('Ouvir artigo')).toBeEnabled());
+
+    fetch
+      .mockResolvedValueOnce({ ok: false, status: 429 })
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(['wav']) });
+
+    fireEvent.click(screen.getByText('Ouvir artigo'));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await act(async () => { jest.advanceTimersByTime(2000); });
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('status')).toHaveTextContent('');
+  } finally {
+    jest.useRealTimers();
+  }
+});

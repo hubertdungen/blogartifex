@@ -104,7 +104,7 @@ export function NeuralReadAloud({ title, content, onClose }) {
       });
       if (response.ok) return response.blob();
       // The engine serves one passage at a time; wait for it rather than failing the whole reading.
-      if (response.status === 429 && attempt < 30) {
+      if (response.status === 429 && attempt < 75) {
         await new Promise((resolve, reject) => {
           const timer = setTimeout(resolve, 2000);
           signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
@@ -152,20 +152,16 @@ export function NeuralReadAloud({ title, content, onClose }) {
 
     current.prefetching = generation;
     try {
-      while (generation === current.generation) {
-        // First, check if the current playing index is still fetching.
-        // If it is, wait for it to finish so we do not run concurrent backend synthesis.
-        const curIndex = current.index;
-        if (curIndex < current.chunks.length) {
-          const curEntry = current.cache && current.cache[curIndex];
-          if (curEntry && curEntry.promise) {
-            try {
-              await curEntry.promise;
-            } catch {
-              // Ignore, passage will handle it
-            }
-            continue;
+      while (generation === current.generation && current.controller && !current.controller.signal.aborted) {
+        // Wait for any in-flight passage fetch so we never send concurrent synthesis requests.
+        const inflight = Object.values(current.cache || {}).find(entry => entry && entry.promise);
+        if (inflight) {
+          try {
+            await inflight.promise;
+          } catch {
+            return;
           }
+          continue;
         }
 
         // Find the first index in prefetch window [current.index + 1, current.index + 3] that needs prefetching
@@ -202,9 +198,6 @@ export function NeuralReadAloud({ title, content, onClose }) {
     setPosition(index);
     setStatus('loading');
     try {
-      // Trigger background sequential prefetching of the next 3 passages
-      processPrefetchQueue(generation);
-
       // Clean up cache entries outside [index - 3, index + 3] window
       if (current.cache) {
         Object.keys(current.cache).forEach(key => {
@@ -219,7 +212,9 @@ export function NeuralReadAloud({ title, content, onClose }) {
         });
       }
 
+      // Always queue the active passage before background prefetching so prefetch never steals the single worker slot.
       const entry = fetchChunk(index, current.controller.signal);
+      processPrefetchQueue(generation);
       let chunkData;
       if (entry.promise) {
         try {
@@ -260,7 +255,8 @@ export function NeuralReadAloud({ title, content, onClose }) {
       return;
     }
     stop();
-    const chunks = speechChunks(articleText(title, content), 600);
+    const chunkLimit = voice?.id?.startsWith('sopro_') ? 320 : 600;
+    const chunks = speechChunks(articleText(title, content), chunkLimit);
     if (!chunks.length) { setError(t('speech.empty')); return; }
     const isSameChunks = current.chunks && current.chunks.length === chunks.length && current.chunks.every((val, idx) => val === chunks[idx]);
     if (!isSameChunks) {

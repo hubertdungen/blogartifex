@@ -122,6 +122,7 @@ async function handleVoice(req, res, url) {
       || !(VOICES.some(voice => voice.id === payload.voice) || /^sopro_ref_[A-Za-z0-9_-]+$/.test(payload.voice))) throw new Error('invalid');
   } catch (error) { return send(res, error.status || 400, { error: 'invalid-request' }); }
   if (!availableVoices().some(voice => voice.id === payload.voice)) return send(res, 503, { error: 'voice-unavailable' });
+  if (res.destroyed) return;
   if (reserved) return send(res, 429, { error: 'busy' }, { 'Retry-After': '2' });
   reserved = true;
   let cancelled = false;
